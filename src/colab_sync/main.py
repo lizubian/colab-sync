@@ -407,9 +407,7 @@ class MiniLLMEngine:
             #   3. repeat_kv 扩展 KV 头 -> 计算缩放点积 scores -> 若 q_len > 1 加 Causal Mask
             #      -> F.softmax(scores, dim=-1) @ v_all 得到 attn_out（形状 [1, num_heads, q_len, head_dim]）
             # ==================================================================
-            num_tokens = len(token_ids)
-            slots = self.kv_cache.manager.allocate_slots(seq_id, num_tokens)
-            self.kv_cache.write_tokens(layer_idx, slots, k, v)
+            self.kv_cache.write_tokens(layer_idx, slots, k[0], v[0])
 
             # num_kv_heads, kv_len, head_dim]
             k_all, v_all = self.kv_cache.read_sequence(layer_idx, seq_id)
@@ -472,9 +470,21 @@ class MiniLLMEngine:
         scheduled = self.scheduler.schedule()
 
         for req in scheduled.prefill_reqs:
-            self.scheduler._forward_single_seq
+            slots = scheduled.allocated_slots[req.seq_id]
+            last_logits = self._forward_single_seq(req.seq_id, req.all_token_ids, start_pos=0, slots=slots)
+            next_tok = int(torch.argmax(last_logits).item())
+            req.output_ids.append(next_tok)
 
-        raise NotImplementedError("请先完成 TODO 2: MiniLLMEngine.step")
+        for req in scheduled.decode_reqs:
+            slots = scheduled.allocated_slots[req.seq_id]
+            start_pos = req.total_len - 1
+            last_logits = self._forward_single_seq(req.seq_id, [req.all_token_ids[-1]], start_pos=start_pos, slots=slots)
+            next_tok = int(torch.argmax(last_logits).item())
+            req.output_ids.append(next_tok)
+
+        finished = self.scheduler.finish_completed(scheduled.prefill_reqs + scheduled.decode_reqs)
+
+        return (scheduled, finished)
 
     def run_to_completion(self, verbose: bool = True) -> dict[int, str]:
         """
@@ -492,7 +502,25 @@ class MiniLLMEngine:
         #      self.tokenizer.decode(req.output_ids, skip_special_tokens=True) 解码生成文本，
         #      组成 {seq_id: text} 字典并返回
         # ======================================================================
-        raise NotImplementedError("请先完成 TODO 3: MiniLLMEngine.run_to_completion")
+
+        step_idx = 0
+        while self.scheduler.has_unfinished_requests():
+            step_idx += 1
+            scheduled, finished = self.step()
+
+            if verbose:
+                print(
+                    f"[Step {step_idx:2d}] Prefill={[r.seq_id for r in scheduled.prefill_reqs]} "
+                    f"Decode={[r.seq_id for r in scheduled.decode_reqs]} "
+                    f"Done={[r.seq_id for r in finished]} "
+                    f"FreeBlocks={self.kv_cache.manager.num_free_blocks}"
+                )
+
+        return {
+            seq_id: self.tokenizer.decode(req.output_ids, skip_special_tokens=True)
+            for seq_id, req in self.all_requests.items()
+        }
+
 
 
 # ==============================================================================
