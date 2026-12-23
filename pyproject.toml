@@ -8,7 +8,9 @@ authors = [
 ]
 requires-python = ">=3.13"
 dependencies = [
+    "numpy>=2.5.5",
     "torch>=2.16.0",
+    "transformers>=5.27.1",
 ]
 
 [project.scripts]
