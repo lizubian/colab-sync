@@ -552,12 +552,15 @@ def run_e2e_test() -> None:
     # 官方参考输出
     inputs = tokenizer(align_prompt, return_tensors="pt")
     with torch.inference_mode():
+        print("[Debug] HF 默认 repetition_penalty =", hf_model.generation_config.repetition_penalty)
         hf_out = hf_model.generate(
             **inputs,
             max_new_tokens=gen_len,
             do_sample=False,
-            eos_token_id=None,  # 强制生成满 gen_len 个 token 方便逐位比对
+            repetition_penalty=1.0,
+            eos_token_id=None,
         )
+
     expected_new_ids = hf_out[0, inputs["input_ids"].shape[1] :].tolist()
 
     # 我们的 MiniLLMEngine 输出
