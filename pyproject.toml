@@ -1,0 +1,19 @@
+[project]
+name = "colab-sync"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "lzb", email = "lzb_00@126.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "torch>=2.16.0",
+]
+
+[project.scripts]
+colab-sync = "colab_sync:main"
+
+[build-system]
+requires = ["uv_build>=0.14.0,<0.15.0"]
+build-backend = "uv_build"
