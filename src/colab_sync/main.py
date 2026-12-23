@@ -305,7 +305,11 @@ class MiniLLMEngine:
         self.num_kv_groups = self.num_heads // self.num_kv_heads
         self.head_dim = self.config.hidden_size // self.num_heads
 
-        rope_theta = getattr(self.config, "rope_theta", 10000.0)
+        rope_params = getattr(self.config, "rope_parameters", None) or {}
+        rope_theta = rope_params.get("rope_theta", getattr(self.config, "rope_theta", 10000.0))
+        print(f"[Debug] 使用的 rope_theta = {rope_theta}")
+
+        # rope_theta = getattr(self.config, "rope_theta", 10000.0)
         cos, sin = precompute_rope_freqs(self.head_dim, max_seq_len, theta=rope_theta)
         self.rope_cos = cos.to(device=self.device, dtype=self.dtype)
         self.rope_sin = sin.to(device=self.device, dtype=self.dtype)
@@ -532,7 +536,7 @@ def run_e2e_test() -> None:
     print(f"正在加载真实模型权重: {MODEL_ID}（CPU FP32，首次运行需下载约 1GB）...")
     t0 = time.perf_counter()
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
-    hf_model = AutoModelForCausalLM.from_pretrained(MODEL_ID, torch_dtype=torch.float32)
+    hf_model = AutoModelForCausalLM.from_pretrained(MODEL_ID, dtype=torch.float32)
     hf_model.eval()
     print(f"模型加载完成，耗时 {time.perf_counter() - t0:.1f}s")
 
