@@ -33,6 +33,36 @@ def apply_rope(
     sin_slice = sin[start_pos : start_pos + seq_len].unsqueeze(0).unsqueeze(0)
     return (x * cos_slice) + (rotate_half(x) * sin_slice)
 
+def repeat_kv_3d(x: torch.Tensor, n_rep: int) -> torch.Tensor:
+    """将单条序列的 KV 扩展为与 Q 同头数：[n_kv, kv_len, D] -> [n_heads, kv_len, D]"""
+    if n_rep == 1:
+        return x
+    n_kv, kv_len, head_dim = x.shape
+    return x[:, None, :, :].expand(n_kv, n_rep, kv_len, head_dim).reshape(n_kv * n_rep, kv_len, head_dim)
+
+def apply_rope_varlen(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, positions: torch.Tensor
+) -> torch.Tensor:
+    """
+    面向变长混合 Batch 的向量化 RoPE！
+    参数:
+        x: [T, num_heads, head_dim]（T 是本拍所有请求拼起来的 token 总数）
+        cos, sin: [max_seq_len, head_dim]
+        positions: [T]（每个 token 在各自序列里的绝对位置）
+    """
+    if positions.numel() > 0:
+        min_pos = int(positions.min().item())
+        max_pos = int(positions.max().item())
+        if min_pos < 0 or max_pos >= cos.shape[0]:
+            raise ValueError(
+                f"RoPE 位置越界: positions 范围 [{min_pos}, {max_pos}], max_seq_len={cos.shape[0]}"
+            )
+    cos_p = cos[positions].unsqueeze(1)  # [T, 1, head_dim]
+    sin_p = sin[positions].unsqueeze(1)  # [T, 1, head_dim]
+    x1, x2 = x.chunk(2, dim=-1)
+    rot = torch.cat([-x2, x1], dim=-1)
+    return (x * cos_p) + (rot * sin_p)
+
 
 def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
     if n_rep == 1:

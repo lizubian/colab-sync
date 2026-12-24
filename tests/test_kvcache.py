@@ -6,8 +6,10 @@ from colab_sync.kvcache import (
     BlockManager,
     PagedKVCache,
     apply_rope,
+    apply_rope_varlen,
     precompute_rope_freqs,
     repeat_kv,
+    repeat_kv_3d,
 )
 
 
@@ -103,7 +105,34 @@ class TestPagedKVCacheAndRope(unittest.TestCase):
         with self.assertRaises(ValueError):
             apply_rope(x, cos, sin, start_pos=-1)
 
-    def test_repeat_kv(self) -> None:
+    def test_apply_rope_varlen_matches_apply_rope_and_bounds(self) -> None:
+        cos, sin = precompute_rope_freqs(head_dim=8, max_seq_len=16)
+        # Seq A: len 3 at start_pos=2; Seq B: len 2 at start_pos=10
+        x_a = torch.randn(3, 4, 8)
+        x_b = torch.randn(2, 4, 8)
+        x_flat = torch.cat([x_a, x_b], dim=0)
+        positions = torch.tensor([2, 3, 4, 10, 11], dtype=torch.long)
+
+        y_flat = apply_rope_varlen(x_flat, cos, sin, positions)
+        y_a_ref = (
+            apply_rope(x_a.transpose(0, 1).unsqueeze(0), cos, sin, start_pos=2)
+            .squeeze(0)
+            .transpose(0, 1)
+        )
+        y_b_ref = (
+            apply_rope(x_b.transpose(0, 1).unsqueeze(0), cos, sin, start_pos=10)
+            .squeeze(0)
+            .transpose(0, 1)
+        )
+        self.assertTrue(torch.allclose(y_flat[:3], y_a_ref, atol=1e-6))
+        self.assertTrue(torch.allclose(y_flat[3:], y_b_ref, atol=1e-6))
+
+        with self.assertRaises(ValueError):
+            apply_rope_varlen(x_flat, cos, sin, torch.tensor([0, 1, 2, 3, 16]))
+        with self.assertRaises(ValueError):
+            apply_rope_varlen(x_flat, cos, sin, torch.tensor([-1, 0, 1, 2, 3]))
+
+    def test_repeat_kv_and_repeat_kv_3d(self) -> None:
         x = torch.randn(1, 2, 3, 4)
         self.assertIs(repeat_kv(x, 1), x)
         rep = repeat_kv(x, 3)
@@ -111,6 +140,12 @@ class TestPagedKVCacheAndRope(unittest.TestCase):
         self.assertTrue(torch.equal(rep[:, 0], x[:, 0]))
         self.assertTrue(torch.equal(rep[:, 2], x[:, 0]))
         self.assertTrue(torch.equal(rep[:, 3], x[:, 1]))
+
+        x3 = x.squeeze(0)
+        self.assertIs(repeat_kv_3d(x3, 1), x3)
+        rep3 = repeat_kv_3d(x3, 3)
+        self.assertEqual(rep3.shape, (6, 3, 4))
+        self.assertTrue(torch.equal(rep3, rep.squeeze(0)))
 
 
 if __name__ == "__main__":
