@@ -16,259 +16,17 @@ Colab CPU 使用方式：
 
 import math
 import time
-from collections import deque
-from dataclasses import dataclass, field
-from enum import Enum
 
 import torch
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-# 默认用 Qwen2.5-0.5B-Instruct（下载 ~1GB，Colab CPU FP32 占 ~2GB 内存，中英文都流畅）
-# 想试 1B+ 模型可直接改成 "TinyLlama/TinyLlama-1.1B-Chat-v1.0" 或 "Qwen/Qwen2.5-1.5B-Instruct"
+from colab_sync.kvcache import PagedKVCache, apply_rope, precompute_rope_freqs, repeat_kv
+from colab_sync.sampler import Sampler, SamplingParams
+from colab_sync.scheduler import ContinuousBatchingScheduler, Request, SchedulerOutputs
+
+# 默认用 Qwen2.5-1.5B-Instruct（想更轻量可改成 "Qwen/Qwen2.5-0.5B-Instruct" 或 "TinyLlama/TinyLlama-1.1B-Chat-v1.0"）
 MODEL_ID = "Qwen/Qwen2.5-1.5B-Instruct"
-
-
-# ==============================================================================
-# 1. 前三关已通关的核心组件（RoPE / GQA / BlockManager / PagedKVCache / Scheduler）
-# ==============================================================================
-
-
-def precompute_rope_freqs(
-    head_dim: int, max_seq_len: int, theta: float = 10000.0
-) -> tuple[torch.Tensor, torch.Tensor]:
-    inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2).float() / head_dim))
-    positions = torch.arange(max_seq_len).float()
-    freqs = torch.outer(positions, inv_freq)
-    emb = torch.cat([freqs, freqs], dim=-1)
-    return emb.cos(), emb.sin()
-
-
-def rotate_half(x: torch.Tensor) -> torch.Tensor:
-    x1, x2 = x.chunk(2, dim=-1)
-    return torch.cat([-x2, x1], dim=-1)
-
-
-def apply_rope(
-    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, start_pos: int
-) -> torch.Tensor:
-    seq_len = x.shape[2]
-    cos_slice = cos[start_pos : start_pos + seq_len].unsqueeze(0).unsqueeze(0)
-    sin_slice = sin[start_pos : start_pos + seq_len].unsqueeze(0).unsqueeze(0)
-    return (x * cos_slice) + (rotate_half(x) * sin_slice)
-
-
-def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
-    if n_rep == 1:
-        return x
-    bsz, n_kv, seq_len, head_dim = x.shape
-    return (
-        x[:, :, None, :, :]
-        .expand(bsz, n_kv, n_rep, seq_len, head_dim)
-        .reshape(bsz, n_kv * n_rep, seq_len, head_dim)
-    )
-
-
-class BlockManager:
-    def __init__(self, num_blocks: int, block_size: int):
-        self.num_blocks = num_blocks
-        self.block_size = block_size
-        self.free_blocks: deque[int] = deque(range(num_blocks))
-        self.block_tables: dict[int, list[int]] = {}
-        self.seq_lens: dict[int, int] = {}
-
-    @property
-    def num_free_blocks(self) -> int:
-        return len(self.free_blocks)
-
-    def can_allocate(self, seq_id: int, num_tokens: int) -> bool:
-        old_len = self.seq_lens.get(seq_id, 0)
-        existing_blocks = len(self.block_tables.get(seq_id, []))
-        needed_blocks = math.ceil((old_len + num_tokens) / self.block_size)
-        return (needed_blocks - existing_blocks) <= len(self.free_blocks)
-
-    def allocate_slots(self, seq_id: int, num_tokens: int) -> list[tuple[int, int]]:
-        old_len = self.seq_lens.get(seq_id, 0)
-        existing_blocks = len(self.block_tables.get(seq_id, []))
-        new_len = old_len + num_tokens
-        needed_blocks = math.ceil(new_len / self.block_size)
-        extra_blocks = needed_blocks - existing_blocks
-        if extra_blocks > len(self.free_blocks):
-            raise RuntimeError("OOM: 无可用物理块")
-
-        table = self.block_tables.setdefault(seq_id, [])
-        for _ in range(extra_blocks):
-            table.append(self.free_blocks.popleft())
-
-        slots = [
-            (table[pos // self.block_size], pos % self.block_size)
-            for pos in range(old_len, new_len)
-        ]
-        self.seq_lens[seq_id] = new_len
-        return slots
-
-    def free_sequence(self, seq_id: int) -> None:
-        if seq_id not in self.block_tables:
-            return
-        self.free_blocks.extend(self.block_tables.pop(seq_id))
-        del self.seq_lens[seq_id]
-
-
-class PagedKVCache:
-    """物理 KV Cache 池：[num_layers, num_blocks, num_kv_heads, block_size, head_dim]"""
-
-    def __init__(
-        self,
-        num_layers: int,
-        num_blocks: int,
-        block_size: int,
-        num_kv_heads: int,
-        head_dim: int,
-        dtype: torch.dtype = torch.float32,
-        device: str = "cpu",
-    ):
-        self.manager = BlockManager(num_blocks=num_blocks, block_size=block_size)
-        pool_shape = (num_layers, num_blocks, num_kv_heads, block_size, head_dim)
-        self.k_pool = torch.zeros(pool_shape, dtype=dtype, device=device)
-        self.v_pool = torch.zeros(pool_shape, dtype=dtype, device=device)
-
-    def write_tokens(
-        self,
-        layer_idx: int,
-        slots: list[tuple[int, int]],
-        k_new: torch.Tensor,
-        v_new: torch.Tensor,
-    ) -> None:
-        for i, (phys_block_id, offset) in enumerate(slots):
-            self.k_pool[layer_idx, phys_block_id, :, offset, :] = k_new[:, i, :]
-            self.v_pool[layer_idx, phys_block_id, :, offset, :] = v_new[:, i, :]
-
-    def read_sequence(
-        self, layer_idx: int, seq_id: int
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        block_table = self.manager.block_tables[seq_id]
-        seq_len = self.manager.seq_lens[seq_id]
-        k_blocks = self.k_pool[layer_idx, block_table]
-        k_seq = k_blocks.transpose(0, 1).reshape(
-            k_blocks.shape[1], -1, k_blocks.shape[-1]
-        )[:, :seq_len, :]
-        v_blocks = self.v_pool[layer_idx, block_table]
-        v_seq = v_blocks.transpose(0, 1).reshape(
-            v_blocks.shape[1], -1, v_blocks.shape[-1]
-        )[:, :seq_len, :]
-        return k_seq, v_seq
-
-
-class SeqStatus(Enum):
-    WAITING = "WAITING"
-    RUNNING = "RUNNING"
-    FINISHED = "FINISHED"
-
-
-@dataclass
-class Request:
-    seq_id: int
-    prompt: str
-    prompt_ids: list[int]
-    max_new_tokens: int
-    eos_token_id: int | None = None
-    output_ids: list[int] = field(default_factory=list)
-    status: SeqStatus = SeqStatus.WAITING
-
-    @property
-    def all_token_ids(self) -> list[int]:
-        return self.prompt_ids + self.output_ids
-
-    @property
-    def total_len(self) -> int:
-        return len(self.prompt_ids) + len(self.output_ids)
-
-    @property
-    def is_finished(self) -> bool:
-        if len(self.output_ids) >= self.max_new_tokens:
-            return True
-        if (
-            self.eos_token_id is not None
-            and self.output_ids
-            and self.output_ids[-1] == self.eos_token_id
-        ):
-            return True
-        return False
-
-
-@dataclass
-class SchedulerOutputs:
-    prefill_reqs: list[Request] = field(default_factory=list)
-    decode_reqs: list[Request] = field(default_factory=list)
-    preempted_reqs: list[Request] = field(default_factory=list)
-    # 新增：记录本拍给每条 seq_id 新分配的物理槽位 [(phys_block_id, offset), ...]
-    allocated_slots: dict[int, list[tuple[int, int]]] = field(default_factory=dict)
-
-
-class ContinuousBatchingScheduler:
-    """阶段 1.8 调度器（正序 FCFS + 记录每条请求本拍拿到的物理槽位）"""
-
-    def __init__(self, block_manager: BlockManager, max_num_seqs: int):
-        self.block_manager = block_manager
-        self.max_num_seqs = max_num_seqs
-        self.waiting: deque[Request] = deque()
-        self.running: list[Request] = []
-
-    def add_request(self, req: Request) -> None:
-        req.status = SeqStatus.WAITING
-        self.waiting.append(req)
-
-    def has_unfinished_requests(self) -> bool:
-        return bool(self.waiting or self.running)
-
-    def _preempt_last_running(self) -> Request:
-        victim = self.running.pop()
-        self.block_manager.free_sequence(victim.seq_id)
-        victim.status = SeqStatus.WAITING
-        self.waiting.appendleft(victim)
-        return victim
-
-    def schedule(self) -> SchedulerOutputs:
-        outputs = SchedulerOutputs()
-        i = 0
-        while i < len(self.running):
-            req = self.running[i]
-            while not self.block_manager.can_allocate(req.seq_id, 1):
-                if len(self.running) > 1:
-                    victim = self._preempt_last_running()
-                    outputs.preempted_reqs.append(victim)
-                    if victim is req:
-                        break
-                else:
-                    raise RuntimeError(f"单条请求 {req.seq_id} 超出总 KV Cache 容量")
-            if i < len(self.running) and self.running[i] is req:
-                slots = self.block_manager.allocate_slots(req.seq_id, 1)
-                outputs.allocated_slots[req.seq_id] = slots
-                outputs.decode_reqs.append(req)
-                i += 1
-
-        if not outputs.preempted_reqs:
-            while self.waiting and len(self.running) < self.max_num_seqs:
-                req = self.waiting[0]
-                if not self.block_manager.can_allocate(req.seq_id, req.total_len):
-                    break
-                self.waiting.popleft()
-                slots = self.block_manager.allocate_slots(req.seq_id, req.total_len)
-                outputs.allocated_slots[req.seq_id] = slots
-                req.status = SeqStatus.RUNNING
-                self.running.append(req)
-                outputs.prefill_reqs.append(req)
-        return outputs
-
-    def finish_completed(self, reqs: list[Request]) -> list[Request]:
-        finished: list[Request] = []
-        for req in reqs:
-            if req.is_finished:
-                req.status = SeqStatus.FINISHED
-                self.block_manager.free_sequence(req.seq_id)
-                self.running.remove(req)
-                finished.append(req)
-        return finished
 
 
 # ==============================================================================
@@ -292,24 +50,28 @@ class MiniLLMEngine:
         block_size: int = 16,
         max_num_seqs: int = 2,
         max_seq_len: int = 512,
+        sampling_params: SamplingParams | None = None,
     ):
         self.hf_model = hf_model.eval()
         self.tokenizer = tokenizer
         self.config = hf_model.config
         self.device = next(hf_model.parameters()).device
         self.dtype = next(hf_model.parameters()).dtype
+        self.max_seq_len = max_seq_len
 
         self.num_layers = self.config.num_hidden_layers
         self.num_heads = self.config.num_attention_heads
         self.num_kv_heads = self.config.num_key_value_heads
         self.num_kv_groups = self.num_heads // self.num_kv_heads
-        self.head_dim = self.config.hidden_size // self.num_heads
+        self.head_dim = getattr(
+            self.config, "head_dim", self.config.hidden_size // self.num_heads
+        )
 
         rope_params = getattr(self.config, "rope_parameters", None) or {}
-        rope_theta = rope_params.get("rope_theta", getattr(self.config, "rope_theta", 10000.0))
-        print(f"[Debug] 使用的 rope_theta = {rope_theta}")
+        rope_theta = rope_params.get(
+            "rope_theta", getattr(self.config, "rope_theta", 10000.0)
+        )
 
-        # rope_theta = getattr(self.config, "rope_theta", 10000.0)
         cos, sin = precompute_rope_freqs(self.head_dim, max_seq_len, theta=rope_theta)
         self.rope_cos = cos.to(device=self.device, dtype=self.dtype)
         self.rope_sin = sin.to(device=self.device, dtype=self.dtype)
@@ -330,17 +92,49 @@ class MiniLLMEngine:
         self._next_seq_id = 1
         self.all_requests: dict[int, Request] = {}
 
+        # 默认贪心解码，保证与官方 generate(do_sample=False) 对齐；支持引擎级与请求级覆盖
+        self.sampling_params = (
+            sampling_params
+            if sampling_params is not None
+            else SamplingParams(temperature=0.0, repetition_penalty=1.0)
+        )
+
+    def _resolve_eos_token_ids(self) -> set[int] | None:
+        eos_ids: set[int] = set()
+        gen_cfg = getattr(self.hf_model, "generation_config", None)
+        gen_eos = getattr(gen_cfg, "eos_token_id", None)
+        if isinstance(gen_eos, int):
+            eos_ids.add(gen_eos)
+        elif isinstance(gen_eos, (list, tuple, set)):
+            eos_ids.update(gen_eos)
+        if self.tokenizer.eos_token_id is not None:
+            eos_ids.add(self.tokenizer.eos_token_id)
+        return eos_ids or None
+
     def submit_request(
-        self, prompt: str, max_new_tokens: int, stop_on_eos: bool = True
+        self,
+        prompt: str,
+        max_new_tokens: int,
+        stop_on_eos: bool = True,
+        sampling_params: SamplingParams | None = None,
     ) -> Request:
         """接收用户文本请求：分词 -> 封装 Request -> 放入调度器 waiting 队列"""
+        if max_new_tokens < 0:
+            raise ValueError(f"max_new_tokens 不能为负数: {max_new_tokens}")
         prompt_ids = self.tokenizer.encode(prompt, add_special_tokens=True)
+        if not prompt_ids:
+            raise ValueError("prompt 分词结果为空，无法执行推理")
+        if len(prompt_ids) > self.max_seq_len:
+            raise ValueError(
+                f"prompt token 长度 ({len(prompt_ids)}) 超过 max_seq_len ({self.max_seq_len})"
+            )
         req = Request(
             seq_id=self._next_seq_id,
             prompt=prompt,
             prompt_ids=prompt_ids,
             max_new_tokens=max_new_tokens,
-            eos_token_id=self.tokenizer.eos_token_id if stop_on_eos else None,
+            eos_token_id=self._resolve_eos_token_ids() if stop_on_eos else None,
+            sampling_params=sampling_params,
         )
         self._next_seq_id += 1
         self.all_requests[req.seq_id] = req
@@ -367,6 +161,8 @@ class MiniLLMEngine:
         返回:
             last_logits: 最后一个位置的词表 logits，形状为 [vocab_size]
         """
+        if not token_ids:
+            raise ValueError("token_ids 不能为空")
         input_ids = torch.tensor(
             [token_ids], dtype=torch.long, device=self.device
         )  # [1, q_len]
@@ -435,8 +231,11 @@ class MiniLLMEngine:
                 )
                 scores.masked_fill_(mask, float("-inf"))
 
-            # [1, num_heads, q_len, head_dim]
-            attn_out = F.softmax(scores, dim=-1) @ v_all
+            # [1, num_heads, q_len, head_dim]（在 FP32 下做 Softmax 保证半精度数值稳定）
+            attn_weights = F.softmax(scores, dim=-1, dtype=torch.float32).to(
+                v_all.dtype
+            )
+            attn_out = attn_weights @ v_all
 
             # [1, q_len, num_heads * head_dim] = [1, q_len, hidden_size]
             attn_out = attn_out.transpose(1, 2).contiguous().view(1, q_len, -1)
@@ -475,15 +274,21 @@ class MiniLLMEngine:
 
         for req in scheduled.prefill_reqs:
             slots = scheduled.allocated_slots[req.seq_id]
-            last_logits = self._forward_single_seq(req.seq_id, req.all_token_ids, start_pos=0, slots=slots)
-            next_tok = int(torch.argmax(last_logits).item())
+            last_logits = self._forward_single_seq(
+                req.seq_id, req.all_token_ids, start_pos=0, slots=slots
+            )
+            params = req.sampling_params or self.sampling_params
+            next_tok = Sampler.sample(last_logits, req.all_token_ids, params=params)
             req.output_ids.append(next_tok)
 
         for req in scheduled.decode_reqs:
             slots = scheduled.allocated_slots[req.seq_id]
             start_pos = req.total_len - 1
-            last_logits = self._forward_single_seq(req.seq_id, [req.all_token_ids[-1]], start_pos=start_pos, slots=slots)
-            next_tok = int(torch.argmax(last_logits).item())
+            last_logits = self._forward_single_seq(
+                req.seq_id, [req.all_token_ids[-1]], start_pos=start_pos, slots=slots
+            )
+            params = req.sampling_params or self.sampling_params
+            next_tok = Sampler.sample(last_logits, req.all_token_ids, params=params)
             req.output_ids.append(next_tok)
 
         finished = self.scheduler.finish_completed(scheduled.prefill_reqs + scheduled.decode_reqs)
@@ -552,7 +357,6 @@ def run_e2e_test() -> None:
     # 官方参考输出
     inputs = tokenizer(align_prompt, return_tensors="pt")
     with torch.inference_mode():
-        print("[Debug] HF 默认 repetition_penalty =", hf_model.generation_config.repetition_penalty)
         hf_out = hf_model.generate(
             **inputs,
             max_new_tokens=gen_len,
@@ -591,7 +395,17 @@ def run_e2e_test() -> None:
     )
     print("=" * 68)
     engine = MiniLLMEngine(
-        hf_model, tokenizer, num_blocks=48, block_size=8, max_num_seqs=2
+        hf_model,
+        tokenizer,
+        num_blocks=48,
+        block_size=8,
+        max_num_seqs=2,
+        sampling_params=SamplingParams(
+            temperature=0.5,
+            top_k=5,
+            top_p=0.7,
+            repetition_penalty=1.1,
+        ),
     )
     prompts = [
         ("用一句话解释什么是 GPU：", 12),  # 请求 1（短输出，先结束释放槽位）
