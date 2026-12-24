@@ -15,6 +15,7 @@ Colab CPU 使用方式：
 """
 
 import math
+import os
 import time
 
 import torch
@@ -25,8 +26,8 @@ from colab_sync.kvcache import PagedKVCache, apply_rope, precompute_rope_freqs, 
 from colab_sync.sampler import Sampler, SamplingParams
 from colab_sync.scheduler import ContinuousBatchingScheduler, Request, SchedulerOutputs
 
-# 默认用 Qwen2.5-1.5B-Instruct（想更轻量可改成 "Qwen/Qwen2.5-0.5B-Instruct" 或 "TinyLlama/TinyLlama-1.1B-Chat-v1.0"）
-MODEL_ID = "Qwen/Qwen2.5-1.5B-Instruct"
+# 默认用 Qwen2.5-1.5B-Instruct，支持通过环境变量 MODEL_ID 指定其他模型名或本地路径（如 Google Drive 目录）
+MODEL_ID = os.environ.get("MODEL_ID", "Qwen/Qwen2.5-1.5B-Instruct")
 
 
 # ==============================================================================
@@ -337,11 +338,20 @@ class MiniLLMEngine:
 # ==============================================================================
 
 
-def run_e2e_test() -> None:
-    print(f"正在加载真实模型权重: {MODEL_ID}（CPU FP32，首次运行需下载约 1GB）...")
+def run_e2e_test(model_id: str | None = None) -> None:
+    target_model = model_id or os.environ.get("MODEL_ID", MODEL_ID)
+    print(f"正在加载模型权重: {target_model} ...")
     t0 = time.perf_counter()
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
-    hf_model = AutoModelForCausalLM.from_pretrained(MODEL_ID, dtype=torch.float32)
+    tokenizer = AutoTokenizer.from_pretrained(target_model)
+    try:
+        hf_model = AutoModelForCausalLM.from_pretrained(
+            target_model, dtype=torch.float32
+        )
+    except TypeError:
+        # 兼容旧版 transformers（参数名为 torch_dtype）
+        hf_model = AutoModelForCausalLM.from_pretrained(
+            target_model, torch_dtype=torch.float32
+        )
     hf_model.eval()
     print(f"模型加载完成，耗时 {time.perf_counter() - t0:.1f}s")
 
