@@ -31,6 +31,28 @@ def _make_tiny_qwen(dtype: torch.dtype = torch.float32) -> Qwen2ForCausalLM:
     return Qwen2ForCausalLM(cfg).to(dtype=dtype).eval()
 
 
+class DummyChatTokenizer(DummyTokenizer):
+    def __init__(self) -> None:
+        self.last_messages: list[dict[str, str]] | None = None
+        self.last_add_special_tokens: bool | None = None
+
+    def apply_chat_template(
+        self,
+        messages: list[dict[str, str]],
+        tokenize: bool = False,
+        add_generation_prompt: bool = True,
+    ) -> str:
+        self.last_messages = messages
+        parts = [f"<{m['role']}>{m['content']}" for m in messages]
+        if add_generation_prompt:
+            parts.append("<assistant>")
+        return "|".join(parts)
+
+    def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+        self.last_add_special_tokens = add_special_tokens
+        return super().encode(text, add_special_tokens=add_special_tokens)
+
+
 class TestBatchedMiniEngine(unittest.TestCase):
     def test_alias_backward_compat(self) -> None:
         self.assertIs(MiniLLMEngine, BatchedMiniEngine)
@@ -282,6 +304,50 @@ class TestBatchedMiniEngine(unittest.TestCase):
         engine.submit_request("abcd", max_new_tokens=5, stop_on_eos=False)
         with self.assertRaises(ValueError):
             engine.run_to_completion(verbose=False)
+
+    def test_use_chat_template(self) -> None:
+        model = _make_tiny_qwen(torch.float32)
+
+        # Tokenizer without apply_chat_template should raise ValueError
+        engine_no_tpl = BatchedMiniEngine(
+            model, DummyTokenizer(), num_blocks=8, block_size=4, max_seq_len=64
+        )
+        with self.assertRaises(ValueError):
+            engine_no_tpl.submit_request(
+                "hi", max_new_tokens=2, use_chat_template=True
+            )
+
+        # Tokenizer with apply_chat_template formats messages and encodes with add_special_tokens=False
+        chat_tok = DummyChatTokenizer()
+        engine = BatchedMiniEngine(
+            model,
+            chat_tok,
+            num_blocks=16,
+            block_size=4,
+            max_num_batched_tokens=8,
+            max_seq_len=64,
+        )
+        req = engine.submit_request(
+            "hi",
+            max_new_tokens=3,
+            stop_on_eos=False,
+            use_chat_template=True,
+            system_prompt="be brief",
+        )
+        self.assertEqual(req.prompt, "hi")
+        self.assertEqual(
+            chat_tok.last_messages,
+            [
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": "hi"},
+            ],
+        )
+        self.assertFalse(chat_tok.last_add_special_tokens)
+        self.assertGreater(len(req.prompt_ids), len("hi"))
+
+        engine.run_to_completion(verbose=False)
+        self.assertEqual(len(req.output_ids), 3)
+        self.assertEqual(engine.kv_cache.manager.num_free_blocks, 16)
 
 
 if __name__ == "__main__":

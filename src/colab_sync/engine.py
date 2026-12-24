@@ -165,11 +165,29 @@ class BatchedMiniEngine:
         max_new_tokens: int,
         stop_on_eos: bool = True,
         sampling_params: SamplingParams | None = None,
+        use_chat_template: bool = False,
+        system_prompt: str | None = None,
     ) -> Request:
-        """接收用户文本请求：分词 -> 封装 Request -> 放入调度器 waiting 队列"""
+        """接收用户文本请求：可选套用 Chat Template -> 分词 -> 封装 Request -> 放入调度器 waiting 队列"""
         if max_new_tokens < 0:
             raise ValueError(f"max_new_tokens 不能为负数: {max_new_tokens}")
-        prompt_ids = self.tokenizer.encode(prompt, add_special_tokens=True)
+        if use_chat_template:
+            if not hasattr(self.tokenizer, "apply_chat_template"):
+                raise ValueError("当前 tokenizer 不支持 apply_chat_template")
+            messages: list[dict[str, str]] = []
+            if system_prompt:
+                messages.append({"role": "system", "content": system_prompt})
+            messages.append({"role": "user", "content": prompt})
+            formatted_prompt = self.tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            prompt_ids = self.tokenizer.encode(
+                formatted_prompt, add_special_tokens=False
+            )
+        else:
+            prompt_ids = self.tokenizer.encode(prompt, add_special_tokens=True)
         if not prompt_ids:
             raise ValueError("prompt 分词结果为空，无法执行推理")
         if len(prompt_ids) > self.max_seq_len:
@@ -414,19 +432,19 @@ def run_e2e_test(model_id: str | None = None) -> None:
     print(f"  Output : {tokenizer.decode(req_check.output_ids)!r}")
 
     # --------------------------------------------------------------------------
-    # Test 2: 多请求混排 Decode + Chunked Prefill 端到端推理演示
+    # Test 2: 多请求混排 Decode + Chunked Prefill（Chat Template + EOS 自动早停）
     # --------------------------------------------------------------------------
     print("\n" + "=" * 72)
-    print("Test 2: 多请求混排（Decode + Chunked Prefill 同拍打包 + Sampler）端到端演示")
+    print("Test 2: 多请求混排（Chat Template + Chunked Prefill + EOS 早停 + Sampler）")
     print("=" * 72)
     engine = BatchedMiniEngine(
         hf_model,
         tokenizer,
-        num_blocks=48,
-        block_size=8,
+        num_blocks=64,
+        block_size=16,
         max_num_seqs=2,
-        max_num_batched_tokens=8,
-        max_seq_len=256,
+        max_num_batched_tokens=16,
+        max_seq_len=512,
         sampling_params=SamplingParams(
             temperature=0.5,
             top_k=5,
@@ -435,12 +453,17 @@ def run_e2e_test(model_id: str | None = None) -> None:
         ),
     )
     prompts = [
-        ("用一句话解释什么是 GPU：", 12),
-        ("Python 列表和元组的区别是：", 20),
-        ("1 + 1 等于几？答：", 10),
+        ("1 + 1 等于几？只回答数字。", 32),
+        ("用两句话简述 Python 列表和元组的区别。", 80),
+        ("用一句话解释什么是 GPU。", 64),
     ]
     for p, max_tok in prompts:
-        engine.submit_request(p, max_new_tokens=max_tok, stop_on_eos=True)
+        engine.submit_request(
+            p,
+            max_new_tokens=max_tok,
+            stop_on_eos=True,
+            use_chat_template=True,
+        )
 
     t1 = time.perf_counter()
     results = engine.run_to_completion(verbose=True)
@@ -452,9 +475,9 @@ def run_e2e_test(model_id: str | None = None) -> None:
         print(f"[Req {seq_id}] Prompt: {req.prompt}")
         print(f"        Output: {text.strip()}\n")
 
-    assert engine.kv_cache.manager.num_free_blocks == 48, "最终物理块未全部归还！"
+    assert engine.kv_cache.manager.num_free_blocks == 64, "最终物理块未全部归还！"
     print(
-        f"[PASS] Test 2: 3 条真实请求混排推理完成（总耗时 {elapsed:.2f}s，物理块 48/48 全部回收）"
+        f"[PASS] Test 2: 3 条真实请求混排推理完成（总耗时 {elapsed:.2f}s，物理块 64/64 全部回收）"
     )
     print("=" * 72)
 
