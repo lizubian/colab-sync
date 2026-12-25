@@ -22,14 +22,14 @@ class TestSampler(unittest.TestCase):
     def test_repetition_penalty_invalid_raises(self) -> None:
         raw = torch.tensor([1.0, 2.0])
         with self.assertRaises(ValueError):
-            apply_repetition_penalty(raw.clone(), [0], penalty=0.0)
+            _ = apply_repetition_penalty(raw.clone(), [0], penalty=0.0)
         with self.assertRaises(ValueError):
-            apply_repetition_penalty(raw.clone(), [0], penalty=-1.5)
+            _ = apply_repetition_penalty(raw.clone(), [0], penalty=-1.5)
 
     def test_top_k(self) -> None:
         raw = torch.tensor([1.0, 5.0, 3.0, 2.0, 4.0])
         out = apply_top_k(raw.clone(), top_k=2)
-        kept = torch.isfinite(out).nonzero(as_tuple=True)[0].tolist()
+        kept = [int(i.item()) for i in torch.isfinite(out).nonzero(as_tuple=True)[0]]
         self.assertEqual(kept, [1, 4])
 
         # Disabled when <= 0 or >= vocab
@@ -39,13 +39,15 @@ class TestSampler(unittest.TestCase):
     def test_top_p_regular_and_single_dominant_token(self) -> None:
         probs = torch.tensor([0.50, 0.30, 0.15, 0.05])
         out = apply_top_p(probs.log(), top_p=0.70)
-        kept = torch.isfinite(out).nonzero(as_tuple=True)[0].tolist()
+        kept = [int(i.item()) for i in torch.isfinite(out).nonzero(as_tuple=True)[0]]
         self.assertEqual(kept, [0, 1])
 
         # First token prob already exceeds top_p -> must keep it without NaN
         probs_dom = torch.tensor([0.03, 0.95, 0.02])
         out_dom = apply_top_p(probs_dom.log(), top_p=0.50)
-        kept_dom = torch.isfinite(out_dom).nonzero(as_tuple=True)[0].tolist()
+        kept_dom = [
+            int(i.item()) for i in torch.isfinite(out_dom).nonzero(as_tuple=True)[0]
+        ]
         self.assertEqual(kept_dom, [1])
         self.assertFalse(torch.isnan(F.softmax(out_dom, dim=-1)).any())
 
@@ -76,4 +78,4 @@ class TestSampler(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    _ = unittest.main()

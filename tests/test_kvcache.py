@@ -2,8 +2,12 @@ import unittest
 
 import torch
 
-from colab_sync.kvcache import (
+from colab_sync.block_manager import (
     BlockManager,
+    PrefixCacheBlockManager,
+    compute_block_hashes,
+)
+from colab_sync.kv_cache import (
     PagedKVCache,
     apply_rope,
     apply_rope_varlen,
@@ -16,9 +20,11 @@ from colab_sync.kvcache import (
 class TestBlockManager(unittest.TestCase):
     def test_invalid_init(self) -> None:
         with self.assertRaises(ValueError):
-            BlockManager(num_blocks=0, block_size=4)
+            _ = BlockManager(num_blocks=0, block_size=4)
         with self.assertRaises(ValueError):
-            BlockManager(num_blocks=4, block_size=0)
+            _ = BlockManager(num_blocks=4, block_size=0)
+        with self.assertRaises(ValueError):
+            _ = compute_block_hashes([1, 2, 3, 4], block_size=0)
 
     def test_allocate_grow_and_free(self) -> None:
         mgr = BlockManager(num_blocks=3, block_size=4)
@@ -51,11 +57,64 @@ class TestBlockManager(unittest.TestCase):
         mgr = BlockManager(num_blocks=2, block_size=4)
         self.assertFalse(mgr.can_allocate(seq_id=1, num_tokens=9))
         with self.assertRaises(RuntimeError):
-            mgr.allocate_slots(seq_id=1, num_tokens=9)
+            _ = mgr.allocate_slots(seq_id=1, num_tokens=9)
         with self.assertRaises(ValueError):
-            mgr.can_allocate(seq_id=1, num_tokens=-1)
+            _ = mgr.can_allocate(seq_id=1, num_tokens=-1)
         with self.assertRaises(ValueError):
-            mgr.allocate_slots(seq_id=1, num_tokens=-1)
+            _ = mgr.allocate_slots(seq_id=1, num_tokens=-1)
+
+    def test_prefix_caching_sharing_resurrection_and_lru_eviction(self) -> None:
+        # 1. 链式哈希上下文敏感性
+        h_a = compute_block_hashes([1, 2, 3, 4, 10, 20, 30, 40, 99], block_size=4)
+        h_b = compute_block_hashes([1, 2, 3, 5, 10, 20, 30, 40, 99], block_size=4)
+        self.assertEqual(len(h_a), 2)
+        self.assertNotEqual(h_a[0], h_b[0])
+        self.assertNotEqual(h_a[1], h_b[1])
+
+        # 2. 活跃并发共享（ref_count == 2）
+        mgr = PrefixCacheBlockManager(num_blocks=4, block_size=4)
+        sys_prompt = [100, 101, 102, 103, 104, 105, 106, 107]  # 2 个满块
+        req1 = sys_prompt + [1, 2]
+        req2 = sys_prompt + [9, 8, 7]
+
+        self.assertEqual(mgr.match_and_allocate_prefix(1, req1), 0)
+        _ = mgr.allocate_slots(1, len(req1))
+        mgr.register_full_blocks(1, req1)
+        self.assertEqual(mgr.num_free_blocks, 1)
+
+        hit2 = mgr.match_and_allocate_prefix(2, req2)
+        self.assertEqual(hit2, 8)
+        _ = mgr.allocate_slots(2, len(req2) - hit2)
+        self.assertEqual(mgr.block_tables[2][:2], mgr.block_tables[1][:2])
+        b0, b1 = mgr.block_tables[1][:2]
+        self.assertEqual(mgr.ref_counts[b0], 2)
+        self.assertEqual(mgr.ref_counts[b1], 2)
+        self.assertEqual(mgr.num_free_blocks, 0)
+
+        # 3. 释放后进入 LRU 队列，新请求命中复活
+        mgr.free_sequence(1)
+        self.assertEqual(mgr.ref_counts[b0], 1)
+        mgr.free_sequence(2)
+        self.assertEqual(mgr.ref_counts[b0], 0)
+        self.assertEqual(mgr.num_free_blocks, 4)
+
+        hit3 = mgr.match_and_allocate_prefix(3, sys_prompt + [55])
+        self.assertEqual(hit3, 8)
+        self.assertEqual(mgr.block_tables[3], [b0, b1])
+        self.assertNotIn(b0, mgr.evictable_blocks)
+        mgr.free_sequence(3)
+
+        # 4. 整除边界保护：prompt 刚好 2 个满块时最多命中 1 块，至少留 1 个未算 token
+        hit_exact = mgr.match_and_allocate_prefix(4, sys_prompt)
+        self.assertEqual(hit_exact, 4)
+        mgr.free_sequence(4)
+
+        # 5. LRU 驱逐淘汰并清理旧哈希
+        _ = mgr.allocate_slots(5, 16)
+        self.assertEqual(mgr.num_free_blocks, 0)
+        self.assertNotIn(compute_block_hashes(sys_prompt, 4)[0], mgr.hash_to_block_id)
+        mgr.free_sequence(5)
+        self.assertEqual(mgr.num_free_blocks, 4)
 
 
 class TestPagedKVCacheAndRope(unittest.TestCase):
@@ -101,9 +160,9 @@ class TestPagedKVCacheAndRope(unittest.TestCase):
         self.assertEqual(y.shape, x.shape)
 
         with self.assertRaises(ValueError):
-            apply_rope(x, cos, sin, start_pos=13)
+            _ = apply_rope(x, cos, sin, start_pos=13)
         with self.assertRaises(ValueError):
-            apply_rope(x, cos, sin, start_pos=-1)
+            _ = apply_rope(x, cos, sin, start_pos=-1)
 
     def test_apply_rope_varlen_matches_apply_rope_and_bounds(self) -> None:
         cos, sin = precompute_rope_freqs(head_dim=8, max_seq_len=16)
@@ -128,9 +187,9 @@ class TestPagedKVCacheAndRope(unittest.TestCase):
         self.assertTrue(torch.allclose(y_flat[3:], y_b_ref, atol=1e-6))
 
         with self.assertRaises(ValueError):
-            apply_rope_varlen(x_flat, cos, sin, torch.tensor([0, 1, 2, 3, 16]))
+            _ = apply_rope_varlen(x_flat, cos, sin, torch.tensor([0, 1, 2, 3, 16]))
         with self.assertRaises(ValueError):
-            apply_rope_varlen(x_flat, cos, sin, torch.tensor([-1, 0, 1, 2, 3]))
+            _ = apply_rope_varlen(x_flat, cos, sin, torch.tensor([-1, 0, 1, 2, 3]))
 
     def test_repeat_kv_and_repeat_kv_3d(self) -> None:
         x = torch.randn(1, 2, 3, 4)
@@ -149,4 +208,4 @@ class TestPagedKVCacheAndRope(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    _ = unittest.main()
